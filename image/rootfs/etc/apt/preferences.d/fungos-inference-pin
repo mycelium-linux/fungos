@@ -1,15 +1,30 @@
-# Pascal (sm_61) ceiling: NVIDIA driver branch 580 is the last Pascal
-# branch; CUDA 13 dropped offline compilation for CC < 7.5. Forbid both
-# cliffs. The pinned Debian snapshot resolves 550 / 12.4 today; a future
-# snapshot may resolve up to 580 / 12.9 without crossing the ceiling.
+# Pascal (sm_61) ceiling: driver 580 last Pascal branch, CUDA 13 dropped
+# CC<7.5. NVIDIA debian12 repo is the only 580 source (debian13 starts 590).
+Package: nvidia-* libcuda* libnvidia-* libegl-nvidia* libgles-nvidia* libglx-nvidia* libnv* libxnvctrl* firmware-nvidia-* xserver-xorg-video-nvidia
+Pin: version 580.196.11-1
+Pin-Priority: 1001
+
+Package: cuda-* libcublas* libnv*
+Pin: origin "developer.download.nvidia.com"
+Pin-Priority: 990
+
 Package: nvidia-* libcuda* libnvidia-*
-Pin: version 581*
+Pin: version 58[1-9]*
 Pin-Priority: -1
 
 Package: nvidia-* libcuda* libnvidia-*
 Pin: version 59*
 Pin-Priority: -1
 
-Package: nvidia-cuda-* libcudart* libcublas* libcurand*
+Package: nvidia-* libcuda* libnvidia-*
+Pin: version 6*
+Pin-Priority: -1
+
+Package: cuda-* libcublas* libnv*
 Pin: version 13*
+Pin-Priority: -1
+
+# Pascal needs proprietary kernel module; open module is Turing+.
+Package: nvidia-kernel-open-dkms nvidia-open nvidia-open-*
+Pin: version *
 Pin-Priority: -1

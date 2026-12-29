@@ -2,9 +2,9 @@
 # NVIDIA driver + CUDA runtime, hardware inventory tools. First-party
 # UMIE/Geode/Mycelium executables are component-bundle owned, never here.
 # Pascal ceiling: driver branch <=580, CUDA <13 (CUDA 13 dropped sm_61).
-# Exact pins live in image/rootfs/etc/apt/preferences.d/fungos-inference-pin;
-# the pinned Debian snapshot currently resolves driver 550 / CUDA 12.4,
-# both Pascal-capable. Requires contrib/non-free/non-free-firmware.
+# Driver/CUDA come from NVIDIA debian12 repo pinned exact in
+# image/build-disk.sh (580.196.11 / CUDA 12.9; debian13 repo starts 590,
+# Debian snapshot resolves 550/12.4). Requires non-free-firmware.
 linux-image-amd64
 linux-headers-amd64
 initramfs-tools
@@ -16,12 +16,11 @@ dosfstools
 e2fsprogs
 cloud-guest-utils
 firmware-misc-nonfree
-nvidia-driver
-nvidia-kernel-dkms
-libcuda1
-libnvidia-ml1
-libcudart12
-libcublas12
+dkms
+gcc
+make
+ca-certificates
+gnupg
 curl
 jq
 pciutils

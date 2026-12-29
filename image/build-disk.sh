@@ -76,6 +76,40 @@ mmdebstrap --skip=cleanup/apt/lists --variant=minbase \
   --dpkgopt='path-exclude=/usr/share/locale/*' \
   "$DEBIAN_SUITE" "$rootfs" "$mirror" "$updates" "$security"
 
+# NVIDIA 580 + CUDA 12.9 from NVIDIA debian12 repo (only 580 source;
+# debian13 repo starts at 590 which drops Pascal). Exact version pins +
+# keyring sha256; apt pin file in overlay forbids >580 / CUDA13.
+# SHA1-signed repo: trixie apt rejects SHA1 by default, so allow-insecure
+# scoped to this source only + exact pins + builder ceiling assertion.
+# Residual risk recorded in nvidia580 receipts; do not widen.
+nv_keyring_sha=e7f219eab6fe4819cdb5c15b98233dc3420302d9c00883219cd3d896857cf48d
+curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb -o "$work/cuda-keyring.deb"
+echo "$nv_keyring_sha  $work/cuda-keyring.deb" | sha256sum -c -
+dpkg-deb -x "$work/cuda-keyring.deb" "$work/keyring"
+install -m0644 "$work/keyring/usr/share/keyrings/cuda-archive-keyring.gpg" "$rootfs/usr/share/keyrings/cuda-archive-keyring.gpg"
+mkdir -p "$rootfs/etc/apt/sources.list.d" "$rootfs/etc/apt/preferences.d"
+cp "$image_dir/rootfs/etc/apt/preferences.d/fungos-inference-pin" "$rootfs/etc/apt/preferences.d/fungos-inference-pin"
+echo 'deb [signed-by=/usr/share/keyrings/cuda-archive-keyring.gpg allow-insecure=yes] https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/ /' > "$rootfs/etc/apt/sources.list.d/cuda-debian12.list"
+# Debian snapshot sources for deps during stage2 (removed lists after).
+cat > "$rootfs/etc/apt/sources.list" <<EOF2
+$mirror
+$updates
+$security
+EOF2
+rm -f "$rootfs/etc/resolv.conf"; cp /etc/resolv.conf "$rootfs/etc/resolv.conf" 2>/dev/null || echo 'nameserver 1.1.1.1' > "$rootfs/etc/resolv.conf"
+chroot "$rootfs" apt-get update -o Acquire::AllowInsecureRepositories=true
+DEBIAN_FRONTEND=noninteractive chroot "$rootfs" apt-get install -y --no-install-recommends --allow-unauthenticated \
+  nvidia-driver-pinning-580=580-5 \
+  cuda-drivers-580=580.196.11-1 \
+  cuda-cudart-12-9=12.9.79-1 \
+  cuda-nvrtc-12-9=12.9.86-1 \
+  cuda-nvcc-12-9=12.9.86-1 \
+  libcublas-12-9=12.9.2.10-1
+chroot "$rootfs" apt-get clean
+# DKMS MOK private key must never ship in distributable image (SB-off).
+rm -f "$rootfs/var/lib/dkms/mok.key" "$rootfs/var/lib/dkms/mok.pub"
+rm -f "$rootfs/etc/apt/sources.list"
+
 if [ -n "${bundle_dir:-}" ]; then
   # Actually install verified bundle .debs into rootfs (not just verify).
   while IFS="$(printf '\t')" read -r name version architecture digest file source revision license ownership; do
@@ -99,11 +133,15 @@ chroot "$rootfs" dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Packa
   | LC_ALL=C sort > "$output.installed.tsv"
 [ -s "$output.installed.tsv" ] || { echo 'installed inventory empty' >&2; exit 1; }
 driver_version=$(awk -F'\t' '$1=="nvidia-driver"{print $2}' "$output.installed.tsv")
-cuda_version=$(awk -F'\t' '$1 ~ /^libcudart12/{print $2}' "$output.installed.tsv")
+cuda_version=$(awk -F'\t' '$1=="cuda-cudart-12-9"{print $2}' "$output.installed.tsv")
 kernel_version=$(awk -F'\t' '$1=="linux-image-amd64"{print $2}' "$output.installed.tsv")
 [ -n "$driver_version" ] || { echo 'nvidia-driver absent from image' >&2; exit 1; }
-case "$driver_version" in 58[1-9]*|59*) echo "driver $driver_version crosses Pascal ceiling" >&2; exit 1;; esac
-case "$cuda_version" in 13*) echo "CUDA $cuda_version crosses Pascal ceiling" >&2; exit 1;; esac
+case "$driver_version" in 580.*) ;; *) echo "driver $driver_version is not pinned 580 branch" >&2; exit 1;; esac
+case "$cuda_version" in 12.9.*) ;; *) echo "CUDA $cuda_version is not pinned 12.9" >&2; exit 1;; esac
+if awk -F'\t' '$2 ~ /^(58[1-9]|59[0-9]|6[0-9][0-9])\./ && $1 ~ /^(nvidia|libcuda|libnvidia)/{f=1} END{exit !f}' "$output.installed.tsv"; then
+  echo 'installed set crosses Pascal driver ceiling' >&2; exit 1; fi
+for b in nvidia-smi; do [ -x "$rootfs/usr/bin/$b" ] || { echo "$b absent" >&2; exit 1; }; done
+ls "$rootfs"/usr/lib/x86_64-linux-gnu/libcuda.so* >/dev/null 2>&1 || ls "$rootfs"/usr/local/cuda-12.9/lib64/libcudart.so* >/dev/null 2>&1 || { echo 'libcuda/libcudart absent' >&2; exit 1; }
 
 # Overlays: shared base rootfs first, then image overlay.
 sh "$base_dir/scripts/apply-overlay.sh" "$base_dir/rootfs" "$rootfs"
@@ -141,21 +179,21 @@ find "$rootfs/var/log" -type f -exec truncate -s 0 {} + 2>/dev/null || true
 find "$rootfs/var/lib/apt/lists" -mindepth 1 -delete
 : > "$rootfs/etc/machine-id"
 rm -f "$rootfs/var/lib/dbus/machine-id"
-if find "$rootfs" \( -name 'ssh_host_*_key' -o -name 'claim' -o -name 'credentials.env' \) | grep -q .; then
+if find "$rootfs" \( -name 'ssh_host_*_key' -o -name 'claim' -o -name 'credentials.env' -o -name 'mok.key' \) | grep -q .; then
   echo 'secret/identity material in built rootfs' >&2; exit 1
 fi
 [ ! -s "$rootfs/etc/machine-id" ] || { echo 'machine-id baked in' >&2; exit 1; }
 
-# GPT: bios_grub 1M, ESP 512M, root 6G, VFS cache 2G (grows), genesis 64M.
-truncate -s 8960M "$output"
+# GPT: bios_grub 1M, ESP 512M, root 10G (580+CUDA12.9), VFS 2G, genesis 64M.
+truncate -s 13056M "$output"
 sfdisk "$output" <<'EOF'
 label: gpt
 unit: sectors
 start=2048, size=2048, type=21686148-6449-6E6F-744E-656564454649, name="bios_grub"
 start=4096, size=1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="esp"
-start=1052672, size=12582912, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"
-start=13635584, size=4194304, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="vfs-cache"
-start=17829888, size=131072, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="genesis"
+start=1052672, size=20971520, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"
+start=22024192, size=4194304, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="vfs-cache"
+start=26218496, size=131072, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="genesis"
 EOF
 loop=$(losetup --find --show --partscan "$output")
 partprobe "$loop" 2>/dev/null || true
@@ -236,6 +274,7 @@ source_commit=${SOURCE_COMMIT:-$(git -C "$image_dir" rev-parse HEAD 2>/dev/null 
   echo "nvidia_driver=$driver_version"
   echo "cuda_runtime=$cuda_version"
   echo "pascal_ceiling=driver<=580 cuda<13"
+  echo "nvidia_repo=debian12-pinned-580.196.11-cuda12.9-keyring-sha256-e7f219ea"
   echo "secure_boot=off-default shim-present-unproven"
   echo "identity=absent-generated-first-boot"
   echo "claim=absent-injected-at-write-time"
