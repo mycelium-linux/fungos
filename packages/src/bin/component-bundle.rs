@@ -174,6 +174,41 @@ fn is_secret_path(entry: &str) -> bool {
         || base == "store.db"
 }
 
+fn required_paths(name: &str) -> Result<&'static [&'static str]> {
+    Ok(match name {
+        // The daemon spawns iroh-tun as a sibling of its own executable;
+        // a mycelium package without the helper cannot run its overlay,
+        // so the gate requires it in the same .deb.
+        "mycelium" => &[
+            "./usr/bin/mycelium",
+            "./usr/bin/iroh-tun",
+            "./usr/lib/systemd/system/mycelium.service",
+            "./usr/share/doc/mycelium/copyright",
+        ],
+        "unibus-core" => &[
+            "./usr/bin/unibus-router",
+            "./usr/bin/unibusctl",
+            "./etc/unibus/hub.json",
+            "./usr/lib/systemd/system/unibus-router.service",
+            "./usr/share/doc/unibus-core/copyright",
+        ],
+        // Dedicated geode system user (sysusers.d), never DynamicUser:
+        // geoded's socket is 0600 + same-UID (SO_PEERCRED), so clients
+        // must run as the stable geode user to lease.
+        "geode-client" => &[
+            "./usr/bin/geoded",
+            "./usr/lib/systemd/system/geode-client.service",
+            "./usr/lib/sysusers.d/geode-client.conf",
+            "./usr/share/doc/geode-client/copyright",
+        ],
+        // Kernel-versioned paths cannot be exact-matched here; the
+        // nvidia_rs.ko + gp10x.fw presence contract is checked below,
+        // and image/build-disk.sh asserts both again in the rootfs.
+        "nvdriver-modules" => &["./usr/share/doc/nvdriver-modules/copyright"],
+        _ => return Err(format!("no required-path contract for {name}").into()),
+    })
+}
+
 fn verify(manifest: &str, directory: &Path, mode: Mode) -> Result<()> {
     if !fs::symlink_metadata(directory)?.file_type().is_dir() {
         return Err("component bundle must be a real directory".into());
@@ -217,34 +252,7 @@ fn verify(manifest: &str, directory: &Path, mode: Mode) -> Result<()> {
                 }
             }
         }
-        let required: &[&str] = match c.name {
-            "mycelium" => &[
-                "./usr/bin/mycelium",
-                "./usr/lib/systemd/system/mycelium.service",
-                "./usr/share/doc/mycelium/copyright",
-            ],
-            "unibus-core" => &[
-                "./usr/bin/unibus-router",
-                "./usr/bin/unibusctl",
-                "./etc/unibus/hub.json",
-                "./usr/lib/systemd/system/unibus-router.service",
-                "./usr/share/doc/unibus-core/copyright",
-            ],
-            // Dedicated `geode` system user (sysusers.d), never DynamicUser:
-            // geoded's socket is 0600 + same-UID (SO_PEERCRED), so clients
-            // must run as the stable geode user to lease.
-            "geode-client" => &[
-                "./usr/bin/geoded",
-                "./usr/lib/systemd/system/geode-client.service",
-                "./usr/lib/sysusers.d/geode-client.conf",
-                "./usr/share/doc/geode-client/copyright",
-            ],
-            // Kernel-versioned paths cannot be exact-matched here; the
-            // nvidia_rs.ko + gp10x.fw presence contract is checked below,
-            // and image/build-disk.sh asserts both again in the rootfs.
-            "nvdriver-modules" => &["./usr/share/doc/nvdriver-modules/copyright"],
-            _ => return Err(format!("no required-path contract for {}", c.name).into()),
-        };
+        let required = required_paths(c.name)?;
         for entry in required {
             if !listing
                 .lines()
@@ -484,6 +492,14 @@ mod tests {
         assert!(parse_for(&one, Mode::Inference).is_err());
         assert!(parse_for(&one, Mode::InferenceNvdriver).is_err());
         assert!(parse_for("", Mode::InferenceNvdriverQualification).is_err());
+    }
+    #[test]
+    fn mycelium_package_must_ship_iroh_tun_sibling() {
+        let required = required_paths("mycelium").unwrap();
+        assert!(required.contains(&"./usr/bin/mycelium"));
+        assert!(required.contains(&"./usr/bin/iroh-tun"));
+        assert!(!is_secret_path("./usr/bin/iroh-tun"));
+        assert!(required_paths("iroh-tun").is_err(), "helper is not a component");
     }
     #[test]
     fn secret_paths_rejected() {
