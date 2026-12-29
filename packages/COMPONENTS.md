@@ -18,6 +18,18 @@ The ISO records `runtime_components=mycelium-only-qualification`; it is not a
 complete operational headless-edge release. Checksums and package provenance
 validation are identical; no enrollment claim or private authority is embedded.
 
+Inference-node sets are separate exact modes, never interchangeable with the
+headless-edge set: `prepare-inference`/`verify-inference` requires exactly
+`mycelium` + `geode-client`; `prepare-inference-qualification` requires
+`geode-client` alone (partial, not operational);
+`prepare-inference-nvdriver`/`verify-inference-nvdriver` requires the
+inference set plus `nvdriver-modules` (prebuilt `nvidia_rs.ko` for the image
+kernel + `gp10x.fw` firmware pack extracted from stock 580.178.04, copyright
+notice required, no maintainer scripts, never self-autoloading — the image
+builder runs depmod and owns per-boot-entry load gating);
+`prepare-inference-nvdriver-qualification` requires `nvdriver-modules` alone
+(partial). A bundle prepared for one mode is rejected by every other mode.
+
 ```sh
 cargo check --locked --manifest-path packages/Cargo.toml --bin component-bundle
 cargo test --locked --manifest-path packages/Cargo.toml --bin component-bundle

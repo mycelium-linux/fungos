@@ -24,10 +24,23 @@ fi
 packages="$tmp_dir/packages"
 : > "$packages"
 while IFS= read -r capability; do
-  # Composition reuses the base declaration; no copied base package list.
+  # Composition reuses a profile declaration; no copied package list.
+  # @<profile> includes base/profiles/<profile>.capabilities recursively
+  # (e.g. @base, @inference-node); cycles are rejected, never looped.
   case "$capability" in
-    @base)
-      "$base_dir/scripts/resolve-packages.sh" "$base_dir/profiles/base.capabilities" >> "$packages"
+    @*)
+      included=${capability#@}
+      case "$included" in *[!a-z0-9-]*|'')
+        echo "invalid profile inclusion: $capability" >&2; exit 1;;
+      esac
+      case ":${FUNGOS_PROFILE_STACK:-}:" in *":$included:"*)
+        echo "profile inclusion cycle: $included" >&2; exit 1;;
+      esac
+      [ -f "$base_dir/profiles/$included.capabilities" ] || {
+        echo "unknown profile inclusion: $capability" >&2; exit 1; }
+      FUNGOS_PROFILE_STACK="${FUNGOS_PROFILE_STACK:+$FUNGOS_PROFILE_STACK:}$included" \
+        "$base_dir/scripts/resolve-packages.sh" \
+        "$base_dir/profiles/$included.capabilities" >> "$packages"
       continue
       ;;
   esac

@@ -1,0 +1,8 @@
+# nvdriver kernel-module runtime. The nvidia_rs module + gp10x.fw
+# firmware pack (extracted from stock 580.178.04) are owner-bundle
+# components (nvdriver-modules), never apt packages: no compiler, no
+# Rust toolchain, no DKMS source in the image. Load gating is owned by
+# image/build-disk.sh per boot entry (cmdline blacklist + modules-load),
+# never by package autoload. kmod is the only apt-side requirement and
+# is already inherited from base; listed to keep the contract explicit.
+kmod

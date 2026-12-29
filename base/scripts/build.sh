@@ -42,7 +42,7 @@ overlay=${CAPABILITY_OVERLAY:-}
 "$base_dir/scripts/resolve-packages.sh" "$base_dir/profiles/$profile.capabilities" "$overlay" > "$package_file"
 packages=$(paste -sd, "$package_file")
 components=main
-[ "$profile" = inference-node ] && components='main contrib non-free non-free-firmware'
+case "$profile" in inference-node|inference-node-nvdriver) components='main contrib non-free non-free-firmware';; esac
 mirror="deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT $DEBIAN_SUITE $components"
 updates_mirror="deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT $DEBIAN_SUITE-updates $components"
 security_mirror="deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/$DEBIAN_SNAPSHOT $DEBIAN_SUITE-security $components"

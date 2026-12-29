@@ -117,7 +117,10 @@ set -- "$base_dir"/scripts/*.sh "$base_dir"/rootfs/usr/libexec/fungos-*
 # shellcheck disable=SC2086
 set -- "$@" $service_scripts
 inference=$("$base_dir/scripts/resolve-packages.sh" "$base_dir/profiles/inference-node.capabilities")
-for required in linux-image-amd64 nvidia-driver libcuda1 libcudart12 shim-signed; do
+# NVIDIA driver/CUDA are not apt-capability packages: image/build-disk.sh
+# installs exact 580.196.11/CUDA 12.9 pins from the NVIDIA debian12 repo
+# and asserts the Pascal ceiling there. Capability set is kernel/boot/tools.
+for required in linux-image-amd64 linux-headers-amd64 shim-signed dkms pciutils; do
   printf '%s\n' "$inference" | grep -Fx "$required" >/dev/null || {
     echo "inference-node missing: $required" >&2; exit 1; }
 done
@@ -128,6 +131,11 @@ done
 if printf '%s\n' "$inference" | grep -E '^(mesa-vulkan-drivers|libwayland-server0|weston)$' >/dev/null; then
   echo "inference-node includes display dependencies" >&2; exit 1
 fi
+# nvdriver variant: same apt package set as inference-node (module swap
+# is bundle + boot-entry only), inherited via @inference-node, no fork.
+nvdriver=$("$base_dir/scripts/resolve-packages.sh" "$base_dir/profiles/inference-node-nvdriver.capabilities")
+[ "$nvdriver" = "$inference" ] || {
+  echo "inference-node-nvdriver package set diverges from inference-node" >&2; exit 1; }
 if command -v shellcheck >/dev/null; then
   shellcheck "$@"
 else

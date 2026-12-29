@@ -10,7 +10,11 @@ base_dir="$image_dir/../base"
 # shellcheck source=/dev/null
 . "$base_dir/config/release.env"
 profile=${PROFILE:-inference-node}
-[ "$profile" = inference-node ] || { echo "only inference-node profile supported" >&2; exit 2; }
+case "$profile" in
+  inference-node) nvdriver=0 ;;
+  inference-node-nvdriver) nvdriver=1 ;;
+  *) echo "only inference-node[-nvdriver] profiles supported" >&2; exit 2 ;;
+esac
 [ "$#" -ge 1 ] && [ "$#" -le 3 ] || { echo 'usage: build-disk.sh NEW_OUTPUT.img [COMPONENT_BUNDLE [VERIFY_MODE]]' >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo 'root required (mmdebstrap, loop mounts)' >&2; exit 1; }
 for tool in mmdebstrap sfdisk mkfs.ext4 mkfs.vfat losetup grub-install sha256sum; do
@@ -51,8 +55,23 @@ if [ "$#" -ge 2 ]; then
   case "$names" in
     geode-client) runtime_components=geode-client-only-partial ;;
     geode-client,mycelium) runtime_components=inference-mycelium-geode ;;
+    geode-client,mycelium,nvdriver-modules) runtime_components=inference-mycelium-geode-nvdriver ;;
+    nvdriver-modules) runtime_components=nvdriver-modules-only-partial ;;
     mycelium,unibus-core) runtime_components=owner-debs ;;
     *) runtime_components="partial:$names" ;;
+  esac
+fi
+# nvdriver variant is meaningless (and its opt-in entry unbootable as
+# labelled) without the gated modules; stock profile must never carry
+# them. Fail before building rather than ship a mislabelled image.
+if [ "$nvdriver" = 1 ]; then
+  case ",${names:-}," in
+    *,nvdriver-modules,*) ;;
+    *) echo 'PROFILE=inference-node-nvdriver requires a component bundle containing nvdriver-modules (verify-inference-nvdriver[-qualification])' >&2; exit 1 ;;
+  esac
+else
+  case ",${names:-}," in
+    *,nvdriver-modules,*) echo 'nvdriver-modules bundle requires PROFILE=inference-node-nvdriver' >&2; exit 1 ;;
   esac
 fi
 
@@ -128,6 +147,35 @@ if [ -n "${bundle_dir:-}" ]; then
   done
   mkdir -p "$rootfs/usr/share/fungos"
   cp "$bundle_dir/components.tsv" "$rootfs/usr/share/fungos/components.tsv"
+fi
+if [ "$nvdriver" = 1 ]; then
+  # Gate contract re-asserted in the assembled rootfs: prebuilt module +
+  # Pascal firmware pack present, auto-tune never enabled (upstream
+  # AUTO_TUNE=0 posture; marginal-card panic/reset warning in audit).
+  find "$rootfs/usr/lib/modules" -name 'nvidia_rs.ko*' 2>/dev/null | grep -q . \
+    || { echo 'nvidia_rs.ko absent from rootfs' >&2; exit 1; }
+  find "$rootfs" -name 'gp10x.fw' | grep -q . \
+    || { echo 'gp10x.fw firmware pack absent from rootfs' >&2; exit 1; }
+  if find "$rootfs/etc/systemd/system" \( -name '*auto*tune*' -o -name '*autotune*' \) | grep -q .; then
+    echo 'nvdriver auto-tune unit enabled; forbidden in fungOS profile' >&2; exit 1
+  fi
+  # Bundle .debs ship no maintainer scripts (gate), so depmod is ours.
+  command -v depmod >/dev/null || { echo 'required tool missing: depmod' >&2; exit 1; }
+  rootfs_kver=$(ls "$rootfs/boot" | sed -n 's/^vmlinuz-//p' | head -1)
+  [ -n "$rootfs_kver" ] || { echo 'kernel image absent from rootfs' >&2; exit 1; }
+  depmod -b "$rootfs" "$rootfs_kver"
+  # Load gating is per-boot-entry kernel cmdline only (see grub.cfg):
+  # a global modprobe blacklist here would break the other entry.
+  # No module options line: upstream auto-tune param name unconfirmed,
+  # and an unknown option can fail module load; disabled by not
+  # enabling any auto-tune service instead.
+  mkdir -p "$rootfs/etc/modprobe.d"
+  cat > "$rootfs/etc/modprobe.d/fungos-nvdriver.conf" <<'NVCONF'
+# nvdriver (nvidia_rs) load gating is per GRUB entry via kernel cmdline:
+# stock entry blacklists nvidia_rs; nvdriver entry blacklists the stock
+# nvidia stack and loads nvidia_rs via modules-load=. Nothing here may
+# blacklist either stack globally. Auto-tune stays disabled.
+NVCONF
 fi
 chroot "$rootfs" dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\t${Architecture}\n' \
   | LC_ALL=C sort > "$output.installed.tsv"
@@ -221,6 +269,40 @@ chmod 0644 "$work/mnt/genesis/README.txt"
 kver=$(ls "$work/mnt/root/boot" | sed -n 's/^vmlinuz-//p' | head -1)
 [ -n "$kver" ] || { echo 'kernel image absent' >&2; exit 1; }
 mkdir -p "$work/mnt/root/boot/grub"
+if [ "$nvdriver" = 1 ]; then
+  # Dual entry, stock default. nvdriver is one-shot: grub-reboot sets
+  # next_entry in grubenv; it is consumed and cleared below before any
+  # kernel loads, so a hang or power cycle returns to the stock entry.
+  # Never grub-set-default the nvdriver entry.
+  command -v grub-editenv >/dev/null || { echo 'required tool missing: grub-editenv' >&2; exit 1; }
+  grub-editenv "$work/mnt/root/boot/grub/grubenv" create
+  cat > "$work/mnt/root/boot/grub/grub.cfg" <<EOF
+set timeout=5
+set default=0
+set fallback=0
+insmod part_gpt
+insmod ext2
+search --no-floppy --label FUNGOS_ROOT --set=root
+load_env
+if [ -n "\$next_entry" ]; then
+  set default="\$next_entry"
+  set next_entry=
+  save_env next_entry
+fi
+menuentry "fungOS inference-node (stock NVIDIA 580, default)" {
+  linux /boot/vmlinuz-$kver root=LABEL=FUNGOS_ROOT ro console=tty0 console=ttyS0,115200n8 modprobe.blacklist=nouveau,nvidia_rs systemd.show_status=1
+  initrd /boot/initrd.img-$kver
+}
+menuentry "fungOS inference-node (nvdriver opt-in, one-shot)" {
+  linux /boot/vmlinuz-$kver root=LABEL=FUNGOS_ROOT ro console=tty0 console=ttyS0,115200n8 modprobe.blacklist=nouveau,nvidia,nvidia_modeset,nvidia_drm,nvidia_uvm fungos.gpu=nvdriver modules-load=nvidia_rs systemd.show_status=1
+  initrd /boot/initrd.img-$kver
+}
+menuentry "fungOS inference-node (recovery serial)" {
+  linux /boot/vmlinuz-$kver root=LABEL=FUNGOS_ROOT ro console=ttyS0,115200n8 modprobe.blacklist=nouveau systemd.unit=rescue.target
+  initrd /boot/initrd.img-$kver
+}
+EOF
+else
 cat > "$work/mnt/root/boot/grub/grub.cfg" <<EOF
 set timeout=2
 set default=0
@@ -236,6 +318,7 @@ menuentry "fungOS inference-node (recovery serial)" {
   initrd /boot/initrd.img-$kver
 }
 EOF
+fi
 # UEFI removable-media boot (SB-off default; shim copied when present).
 grub-install --target=x86_64-efi --efi-directory="$work/mnt/esp" \
   --boot-directory="$work/mnt/root/boot" --removable --no-nvram \
@@ -282,6 +365,14 @@ source_commit=${SOURCE_COMMIT:-$(git -C "$image_dir" rev-parse HEAD 2>/dev/null 
   echo "artifact=$(basename "$output")"
   echo "artifact_sha256=$(sha256sum "$output" | cut -d' ' -f1)"
   echo "installed_sha256=$(sha256sum "$output.installed.tsv" | cut -d' ' -f1)"
+  if [ "$nvdriver" = 1 ]; then
+    echo "gpu_default=stock-nvidia-580.196.11-blacklist-nvidia_rs"
+    echo "gpu_optin=nvdriver-nvidia_rs-blacklist-stock-stack-fungos.gpu=nvdriver-modules-load=nvidia_rs"
+    echo "gpu_optin_semantics=one-shot-grubenv-next_entry-consumed-before-kernel-load-hang-or-power-cycle-returns-to-stock"
+    echo "nvdriver_firmware=gp10x.fw-extracted-from-stock-580.178.04"
+    echo "mixed_userspace_risk=userspace-580.196.11+firmware-580.178.04-unproven-on-GP104-field-evidence-other-cards-only"
+    echo "nvdriver_auto_tune=disabled-no-service-enabled"
+  fi
 } > "$output.manifest"
 sha256sum "$output" > "$output.sha256"
 echo "built $output driver=$driver_version cuda=$cuda_version kernel=$kver"

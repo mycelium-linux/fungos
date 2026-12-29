@@ -1,0 +1,8 @@
+# inference-node variant: identical userspace (stock NVIDIA 580.196.11 +
+# CUDA 12.9 pins in image/build-disk.sh), kernel module swapped per boot
+# entry. Stock 580 entry is the default; nvdriver (nvidia_rs) is a
+# one-shot opt-in GRUB entry. Modules arrive only via the gated
+# nvdriver-modules component bundle, never from apt. See
+# image/build-disk.sh PROFILE=inference-node-nvdriver.
+@inference-node
+nvdriver-runtime

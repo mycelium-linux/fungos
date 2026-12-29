@@ -36,6 +36,27 @@ sh image/write-disk.sh out/fungos-inference-node-amd64.img   # dry-run
 # Real write requires Avery go + approved serial; see script gates.
 ```
 
+## nvdriver variant (inference-node-nvdriver)
+
+```sh
+PROFILE=inference-node-nvdriver sudo sh image/build-disk.sh \
+  out/fungos-inference-node-nvdriver-amd64.img /path/to/bundle verify-inference-nvdriver
+```
+
+Same stock NVIDIA 580.196.11 + CUDA 12.9 userspace; the gated
+`nvdriver-modules` bundle component adds `nvidia_rs.ko` + `gp10x.fw`
+(firmware extracted from stock 580.178.04 — mixed-version risk labelled
+in the manifest, unproven on GP104). GRUB: stock 580 entry default
+(blacklists `nvidia_rs`), nvdriver entry one-shot opt-in via
+`grub-reboot 1` (blacklists the stock stack, `fungos.gpu=nvdriver`,
+`modules-load=nvidia_rs`; `next_entry` is consumed before the kernel
+loads, so hang/power-cycle returns to stock — never `grub-set-default`
+it), recovery entry unchanged. Auto-tune stays disabled. Building the
+variant without an `nvdriver-modules` bundle fails; the stock profile
+rejects one. QEMU proof for the variant must additionally show the
+stock entry boots with `nvidia_rs` blacklisted and the nvdriver entry
+fails clean (typed, phone-home unaffected) with no GPU present.
+
 ## QEMU proof
 
 ```sh
