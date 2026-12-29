@@ -1,0 +1,13 @@
+[Unit]
+Description=fungOS genesis first-boot (temp enrollment seam)
+After=network.target systemd-networkd.service
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/fungos-genesis-firstboot
+RemainAfterExit=yes
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

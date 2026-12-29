@@ -1,0 +1,15 @@
+[Unit]
+Description=UMIE inference node (component-bundle owned; absent in baseline image)
+ConditionPathExists=/usr/lib/fungos/umie/umie-serve
+After=network-online.target fungos-genesis-firstboot.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/fungos/umie/umie-serve
+Restart=on-failure
+DynamicUser=yes
+StateDirectory=fungos-umie
+CacheDirectory=fungos-vfs
+
+[Install]
+WantedBy=multi-user.target

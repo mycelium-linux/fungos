@@ -116,6 +116,18 @@ set -- "$base_dir"/scripts/*.sh "$base_dir"/rootfs/usr/libexec/fungos-*
 # Service paths are repository-owned and contain no whitespace.
 # shellcheck disable=SC2086
 set -- "$@" $service_scripts
+inference=$("$base_dir/scripts/resolve-packages.sh" "$base_dir/profiles/inference-node.capabilities")
+for required in linux-image-amd64 nvidia-driver libcuda1 libcudart12 shim-signed; do
+  printf '%s\n' "$inference" | grep -Fx "$required" >/dev/null || {
+    echo "inference-node missing: $required" >&2; exit 1; }
+done
+for inherited in $headless; do
+  printf '%s\n' "$inference" | grep -Fx "$inherited" >/dev/null || {
+    echo "inference-node failed to inherit headless-edge package: $inherited" >&2; exit 1; }
+done
+if printf '%s\n' "$inference" | grep -E '^(mesa-vulkan-drivers|libwayland-server0|weston)$' >/dev/null; then
+  echo "inference-node includes display dependencies" >&2; exit 1
+fi
 if command -v shellcheck >/dev/null; then
   shellcheck "$@"
 else

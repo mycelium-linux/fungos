@@ -1,0 +1,248 @@
+#!/bin/sh
+# Preinstalled fungOS disk image builder (bootable-installed, no installer
+# interaction). Shell tooling consistent with installer/; runs on bob/boat
+# Linux build hosts only. Image contains NO claim, NO secret values, NO
+# identity: machine-id empty, SSH host keys absent, genesis partition empty.
+# Temp MYC1 claim is injected at write time (write-disk.sh) or PXE-bind.
+set -eu
+image_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+base_dir="$image_dir/../base"
+# shellcheck source=/dev/null
+. "$base_dir/config/release.env"
+profile=${PROFILE:-inference-node}
+[ "$profile" = inference-node ] || { echo "only inference-node profile supported" >&2; exit 2; }
+[ "$#" -ge 1 ] && [ "$#" -le 3 ] || { echo 'usage: build-disk.sh NEW_OUTPUT.img [COMPONENT_BUNDLE [VERIFY_MODE]]' >&2; exit 2; }
+[ "$(id -u)" = 0 ] || { echo 'root required (mmdebstrap, loop mounts)' >&2; exit 1; }
+for tool in mmdebstrap sfdisk mkfs.ext4 mkfs.vfat losetup grub-install sha256sum; do
+  command -v "$tool" >/dev/null || { echo "required tool missing: $tool" >&2; exit 1; }
+done
+output=$(realpath -m "$1")
+[ ! -e "$output" ] || { echo "output exists: $output" >&2; exit 1; }
+mkdir -p "$(dirname "$output")"
+work=$(mktemp -d)
+loop=""
+cleanup() {
+  for m in "$work/mnt/esp" "$work/mnt/genesis" "$work/mnt/vfs" "$work/mnt/root"; do
+    mountpoint -q "$m" 2>/dev/null && umount "$m" || true
+  done
+  [ -n "$loop" ] && losetup -d "$loop" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT HUP INT TERM
+
+# Secret/identity rejection, same guard list as installer/build.sh.
+if find "$image_dir/rootfs" \( -name 'ssh_host_*' -o -name '.mycelium' \
+     -o -name 'credentials.env' -o -name '.env' -o -name 'claim' \
+     -o -name 'first-contact.env' \) | grep -q .; then
+  echo 'host identity or credential state found in image overlay' >&2; exit 1
+fi
+
+runtime_components=absent
+if [ "$#" -ge 2 ]; then
+  component_tool=${FUNGOS_COMPONENT_TOOL:-"$image_dir/../packages/target/release/component-bundle"}
+  [ -x "$component_tool" ] || { echo 'build the Rust component-bundle verifier first' >&2; exit 1; }
+  verify_mode=${3:-verify}
+  "$component_tool" "$verify_mode" "$2"
+  (cd "$2" && sha256sum -c SHA256SUMS)
+  bundle_dir=$(realpath "$2")
+  # Label from actual component set, never assumed. Partial bundles are
+  # labelled partial; mycelium absent => no fleet runtime claim.
+  names=$(cut -f1 "$bundle_dir/components.tsv" | grep -v '^#' | sort | paste -sd, -)
+  case "$names" in
+    geode-client) runtime_components=geode-client-only-partial ;;
+    geode-client,mycelium) runtime_components=inference-mycelium-geode ;;
+    mycelium,unibus-core) runtime_components=owner-debs ;;
+    *) runtime_components="partial:$names" ;;
+  esac
+fi
+
+"$base_dir/scripts/resolve-packages.sh" "$base_dir/profiles/$profile.capabilities" > "$work/packages"
+packages=$(paste -sd, "$work/packages")
+# Inference profile needs contrib/non-free/non-free-firmware (NVIDIA).
+components='main contrib non-free non-free-firmware'
+mirror="deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT $DEBIAN_SUITE $components"
+updates="deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT $DEBIAN_SUITE-updates $components"
+security="deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/$DEBIAN_SNAPSHOT $DEBIAN_SUITE-security $components"
+rootfs="$work/rootfs"
+mmdebstrap --skip=cleanup/apt/lists --variant=minbase \
+  --keyring=/usr/share/keyrings/debian-archive-keyring.gpg \
+  --architectures=amd64 --include="$packages" \
+  --aptopt='Acquire::Languages "none"' \
+  --aptopt='APT::Install-Recommends "false"' \
+  --aptopt='APT::Install-Suggests "false"' \
+  --dpkgopt='path-exclude=/usr/share/doc/*' \
+  --dpkgopt='path-include=/usr/share/doc/*/copyright' \
+  --dpkgopt='path-exclude=/usr/share/man/*' \
+  --dpkgopt='path-exclude=/usr/share/locale/*' \
+  "$DEBIAN_SUITE" "$rootfs" "$mirror" "$updates" "$security"
+
+if [ -n "${bundle_dir:-}" ]; then
+  # Actually install verified bundle .debs into rootfs (not just verify).
+  while IFS="$(printf '\t')" read -r name version architecture digest file source revision license ownership; do
+    case "$name" in ''|'#'*) continue ;; esac
+    [ "$architecture" = amd64 ] || { echo "bundle component $name not amd64" >&2; exit 1; }
+    dpkg --root="$rootfs" --force-depends -i "$bundle_dir/$file"
+  done < "$bundle_dir/components.tsv"
+  chroot "$rootfs" systemd-sysusers 2>/dev/null || true
+  # Enable units shipped by bundle components.
+  for unit in geode-client mycelium unibus-core; do
+    if [ -f "$rootfs/usr/lib/systemd/system/$unit.service" ]; then
+      mkdir -p "$rootfs/etc/systemd/system/multi-user.target.wants"
+      ln -sfn "/usr/lib/systemd/system/$unit.service" \
+        "$rootfs/etc/systemd/system/multi-user.target.wants/$unit.service"
+    fi
+  done
+  mkdir -p "$rootfs/usr/share/fungos"
+  cp "$bundle_dir/components.tsv" "$rootfs/usr/share/fungos/components.tsv"
+fi
+chroot "$rootfs" dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\t${Architecture}\n' \
+  | LC_ALL=C sort > "$output.installed.tsv"
+[ -s "$output.installed.tsv" ] || { echo 'installed inventory empty' >&2; exit 1; }
+driver_version=$(awk -F'\t' '$1=="nvidia-driver"{print $2}' "$output.installed.tsv")
+cuda_version=$(awk -F'\t' '$1 ~ /^libcudart12/{print $2}' "$output.installed.tsv")
+kernel_version=$(awk -F'\t' '$1=="linux-image-amd64"{print $2}' "$output.installed.tsv")
+[ -n "$driver_version" ] || { echo 'nvidia-driver absent from image' >&2; exit 1; }
+case "$driver_version" in 58[1-9]*|59*) echo "driver $driver_version crosses Pascal ceiling" >&2; exit 1;; esac
+case "$cuda_version" in 13*) echo "CUDA $cuda_version crosses Pascal ceiling" >&2; exit 1;; esac
+
+# Overlays: shared base rootfs first, then image overlay.
+sh "$base_dir/scripts/apply-overlay.sh" "$base_dir/rootfs" "$rootfs"
+sh "$base_dir/scripts/apply-overlay.sh" "$image_dir/rootfs" "$rootfs"
+chmod 0755 "$rootfs/usr/libexec/fungos-first-contact" \
+  "$rootfs/usr/libexec/fungos-verify-update" \
+  "$rootfs/usr/libexec/fungos-genesis-firstboot"
+# Overlay files ship 0660 in repo; daemons run as non-root users
+# (systemd-network) must read their config. Normalize config trees.
+find "$rootfs/etc/fungos" "$rootfs/etc/apt/preferences.d" "$rootfs/etc/modprobe.d" \
+  "$rootfs/etc/sysctl.d" "$rootfs/etc/systemd" "$rootfs/etc/ssh/sshd_config.d" \
+  "$rootfs/usr/lib/systemd/system" -type f -exec chmod 0644 {} + 2>/dev/null || true
+find "$rootfs/etc/systemd" -type d -exec chmod 0755 {} + 2>/dev/null || true
+mkdir -p "$rootfs/var/log/journal"
+mkdir -p "$rootfs/etc/systemd/system/multi-user.target.wants" \
+  "$rootfs/etc/systemd/system/network-online.target.wants" \
+  "$rootfs/usr/lib/fungos/first-contact.d" \
+  "$rootfs/var/cache/fungos-vfs" "$rootfs/boot/efi"
+ln -sfn /run/systemd/resolve/stub-resolv.conf "$rootfs/etc/resolv.conf"
+for unit in systemd-networkd systemd-resolved ssh fungos-first-contact fungos-genesis-firstboot fungos-umie; do
+  ln -sfn "/usr/lib/systemd/system/$unit.service" \
+    "$rootfs/etc/systemd/system/multi-user.target.wants/$unit.service"
+done
+ln -sfn /usr/lib/systemd/system/systemd-networkd-wait-online.service \
+  "$rootfs/etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service"
+echo fungos-node > "$rootfs/etc/hostname"
+cat > "$rootfs/etc/fstab" <<'EOF'
+LABEL=FUNGOS_ROOT / ext4 defaults,noatime 0 1
+LABEL=FUNGOS_ESP /boot/efi vfat umask=0077 0 2
+LABEL=FUNGOS_VFS /var/cache/fungos-vfs ext4 defaults,noatime 0 2
+EOF
+# Identity absent: generated first boot.
+find "$rootfs/etc/ssh" -maxdepth 1 -name 'ssh_host_*' -delete
+find "$rootfs/var/log" -type f -exec truncate -s 0 {} + 2>/dev/null || true
+find "$rootfs/var/lib/apt/lists" -mindepth 1 -delete
+: > "$rootfs/etc/machine-id"
+rm -f "$rootfs/var/lib/dbus/machine-id"
+if find "$rootfs" \( -name 'ssh_host_*_key' -o -name 'claim' -o -name 'credentials.env' \) | grep -q .; then
+  echo 'secret/identity material in built rootfs' >&2; exit 1
+fi
+[ ! -s "$rootfs/etc/machine-id" ] || { echo 'machine-id baked in' >&2; exit 1; }
+
+# GPT: bios_grub 1M, ESP 512M, root 6G, VFS cache 2G (grows), genesis 64M.
+truncate -s 8960M "$output"
+sfdisk "$output" <<'EOF'
+label: gpt
+unit: sectors
+start=2048, size=2048, type=21686148-6449-6E6F-744E-656564454649, name="bios_grub"
+start=4096, size=1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="esp"
+start=1052672, size=12582912, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"
+start=13635584, size=4194304, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="vfs-cache"
+start=17829888, size=131072, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="genesis"
+EOF
+loop=$(losetup --find --show --partscan "$output")
+partprobe "$loop" 2>/dev/null || true
+udevadm settle 2>/dev/null || true
+i=0; while [ ! -b "${loop}p5" ] && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done
+[ -b "${loop}p5" ] || { echo "loop partitions did not appear for $loop" >&2; exit 1; }
+mkfs.vfat -F 32 -n FUNGOS_ESP "${loop}p2" >/dev/null
+mkfs.ext4 -q -L FUNGOS_ROOT "${loop}p3"
+mkfs.ext4 -q -L FUNGOS_VFS "${loop}p4"
+mkfs.ext4 -q -L FUNGOS_GENESIS "${loop}p5"
+mkdir -p "$work/mnt/root" "$work/mnt/esp" "$work/mnt/vfs" "$work/mnt/genesis"
+mount "${loop}p3" "$work/mnt/root"
+mount "${loop}p2" "$work/mnt/esp"
+mount "${loop}p4" "$work/mnt/vfs"
+mount "${loop}p5" "$work/mnt/genesis"
+cp -a "$rootfs/." "$work/mnt/root/"
+mkdir -p "$work/mnt/root/boot/efi"
+# Genesis partition ships empty except a non-secret README.
+cat > "$work/mnt/genesis/README.txt" <<'EOF'
+Claim + first-contact.env are injected at write/PXE-bind time only.
+This partition is empty in the distributable image by design.
+EOF
+chmod 0644 "$work/mnt/genesis/README.txt"
+
+kver=$(ls "$work/mnt/root/boot" | sed -n 's/^vmlinuz-//p' | head -1)
+[ -n "$kver" ] || { echo 'kernel image absent' >&2; exit 1; }
+mkdir -p "$work/mnt/root/boot/grub"
+cat > "$work/mnt/root/boot/grub/grub.cfg" <<EOF
+set timeout=2
+set default=0
+insmod part_gpt
+insmod ext2
+search --no-floppy --label FUNGOS_ROOT --set=root
+menuentry "fungOS inference-node" {
+  linux /boot/vmlinuz-$kver root=LABEL=FUNGOS_ROOT ro console=tty0 console=ttyS0,115200n8 modprobe.blacklist=nouveau systemd.show_status=1
+  initrd /boot/initrd.img-$kver
+}
+menuentry "fungOS inference-node (recovery serial)" {
+  linux /boot/vmlinuz-$kver root=LABEL=FUNGOS_ROOT ro console=ttyS0,115200n8 modprobe.blacklist=nouveau systemd.unit=rescue.target
+  initrd /boot/initrd.img-$kver
+}
+EOF
+# UEFI removable-media boot (SB-off default; shim copied when present).
+grub-install --target=x86_64-efi --efi-directory="$work/mnt/esp" \
+  --boot-directory="$work/mnt/root/boot" --removable --no-nvram \
+  --modules="part_gpt ext2 fat search" >/dev/null
+if [ -f "$work/mnt/root/usr/lib/shim/shimx64.efi.signed" ]; then
+  cp "$work/mnt/root/usr/lib/shim/shimx64.efi.signed" "$work/mnt/esp/EFI/BOOT/BOOTX64.EFI"
+  cp "$work/mnt/root/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed" \
+     "$work/mnt/esp/EFI/BOOT/grubx64.efi" 2>/dev/null || true
+fi
+# Signed Debian grub reads EFI/debian/grub.cfg (and /boot/grub on ESP),
+# not only EFI/BOOT/grub.cfg — install the search stub in all three.
+for d in "$work/mnt/esp/EFI/debian" "$work/mnt/esp/boot/grub"; do
+  mkdir -p "$d"
+  cat > "$d/grub.cfg" <<'STUB'
+search --no-floppy --label FUNGOS_ROOT --set=root
+set prefix=($root)/boot/grub
+configfile $prefix/grub.cfg
+STUB
+done
+cp "$work/mnt/esp/EFI/debian/grub.cfg" "$work/mnt/esp/EFI/BOOT/grub.cfg"
+# BIOS boot via bios_grub partition.
+grub-install --target=i386-pc --boot-directory="$work/mnt/root/boot" \
+  --modules="part_gpt ext2 biosdisk search" "$loop" >/dev/null
+sync
+umount "$work/mnt/genesis" "$work/mnt/vfs" "$work/mnt/esp" "$work/mnt/root"
+losetup -d "$loop"; loop=""
+
+source_commit=${SOURCE_COMMIT:-$(git -C "$image_dir" rev-parse HEAD 2>/dev/null || echo unknown)}
+{
+  echo "profile=$profile"
+  echo "runtime_components=$runtime_components"
+  echo "debian_suite=$DEBIAN_SUITE"
+  echo "debian_snapshot=$DEBIAN_SNAPSHOT"
+  echo "snapshot_note=pinned; refresh+requalify owed before production"
+  echo "kernel=$kver"
+  echo "nvidia_driver=$driver_version"
+  echo "cuda_runtime=$cuda_version"
+  echo "pascal_ceiling=driver<=580 cuda<13"
+  echo "secure_boot=off-default shim-present-unproven"
+  echo "identity=absent-generated-first-boot"
+  echo "claim=absent-injected-at-write-time"
+  echo "source_commit=$source_commit"
+  echo "artifact=$(basename "$output")"
+  echo "artifact_sha256=$(sha256sum "$output" | cut -d' ' -f1)"
+  echo "installed_sha256=$(sha256sum "$output.installed.tsv" | cut -d' ' -f1)"
+} > "$output.manifest"
+sha256sum "$output" > "$output.sha256"
+echo "built $output driver=$driver_version cuda=$cuda_version kernel=$kver"

@@ -1,0 +1,15 @@
+# Pascal (sm_61) ceiling: NVIDIA driver branch 580 is the last Pascal
+# branch; CUDA 13 dropped offline compilation for CC < 7.5. Forbid both
+# cliffs. The pinned Debian snapshot resolves 550 / 12.4 today; a future
+# snapshot may resolve up to 580 / 12.9 without crossing the ceiling.
+Package: nvidia-* libcuda* libnvidia-*
+Pin: version 581*
+Pin-Priority: -1
+
+Package: nvidia-* libcuda* libnvidia-*
+Pin: version 59*
+Pin-Priority: -1
+
+Package: nvidia-cuda-* libcudart* libcublas* libcurand*
+Pin: version 13*
+Pin-Priority: -1
