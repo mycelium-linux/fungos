@@ -310,14 +310,16 @@ def enroll(seed, instance_id, hostname):
         if run(["id", ssh_user]).returncode != 0:
             run(["useradd", "--create-home", "--shell", "/bin/bash", ssh_user])
             run(["passwd", "-l", ssh_user])
-        with open("/etc/ssh/fungos_ca.pub", "w") as f:
-            f.write(ca_pub + "\n")
-        os.makedirs("/etc/ssh/authorized_principals", exist_ok=True)
-        with open(f"/etc/ssh/authorized_principals/{ssh_user}", "w") as f:
-            for p in principals:
-                f.write(str(p) + "\n")
-        with open("/etc/ssh/sshd_config.d/60-fungos-vm.conf", "w") as f:
-            f.write("TrustedUserCAKeys /etc/ssh/fungos_ca.pub\n"
+        # fsync: hard power loss after enroll must not zero CA/principals
+        def write_fsync(path, data):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(data); f.flush(); os.fsync(f.fileno())
+        write_fsync("/etc/ssh/fungos_ca.pub", ca_pub + "\n")
+        write_fsync(f"/etc/ssh/authorized_principals/{ssh_user}",
+                    "".join(str(p) + "\n" for p in principals))
+        write_fsync("/etc/ssh/sshd_config.d/60-fungos-vm.conf",
+                    "TrustedUserCAKeys /etc/ssh/fungos_ca.pub\n"
                     "AuthorizedPrincipalsFile /etc/ssh/authorized_principals/%u\n")
         if run(["sshd", "-t"]).returncode == 0:
             run(["systemctl", "--no-block", "restart", "ssh.service"])
@@ -332,6 +334,8 @@ def enroll(seed, instance_id, hostname):
     with open(RECEIPT, "w") as f:
         json.dump({k: v for k, v in result.items()
                    if "sha256" not in k}, f, indent=1)
+        f.flush(); os.fsync(f.fileno())
+    os.sync()
     log(f"enrolled instance={instance_id} desktop={desktop} "
         f"node_type={node_type} genesis={result['genesis']} "
         f"mycelium={result['mycelium']} ssh={result['ssh_cert']}")
