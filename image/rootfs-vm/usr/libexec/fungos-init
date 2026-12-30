@@ -254,7 +254,11 @@ def enroll(seed, instance_id, hostname):
         result["mycelium_claim_sha256"] = hashlib.sha256(
             myc_claim.encode()).hexdigest()
         if r.returncode != 0:
-            log("enroll-failed mycelium-setup")
+            tail = re.sub(r"MYC1-[A-Za-z0-9._-]+", "MYC1-<redacted>",
+                          (r.stdout + r.stderr).strip().splitlines()[-1:]
+                          and (r.stdout + r.stderr).strip().splitlines()[-1]
+                          or "")
+            log(f"enroll-failed mycelium-setup rc={r.returncode} {tail[:200]}")
             return 1
         run(["systemctl", "start", "mycelium.service"])
         # iroh-tun overlay enable, best-effort labelled.
@@ -274,6 +278,25 @@ def enroll(seed, instance_id, hostname):
         result["mycelium"] = "enrolled"
         result["iroh_tun"] = tun
         log(f"mycelium-enrolled iroh_tun={tun}")
+        # Mesh hello verification from guest daemon (root; operator user
+        # cannot read /var/lib/mycelium socket). Poll peers up to 60s,
+        # log hello hostnames so phone-home/serial proves symmetric mesh.
+        hello = []
+        for _ in range(30):
+            p = run(["mycelium", "peers", "--json"])
+            try:
+                peers = json.loads(p.stdout)
+                if isinstance(peers, dict):
+                    peers = peers.get("peers", [])
+                hello = sorted({str(x.get("hello", {}).get("hostname", ""))
+                                for x in peers if isinstance(x, dict)} - {""})
+            except Exception:
+                hello = []
+            if len(hello) >= 2:
+                break
+            time.sleep(2)
+        result["mesh_hello"] = hello
+        log(f"mesh-hello peers={','.join(hello) or 'none'}")
     else:
         result["mycelium"] = "absent-labelled-pending-myc1-mint"
 
