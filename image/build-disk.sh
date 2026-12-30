@@ -11,10 +11,14 @@ base_dir="$image_dir/../base"
 . "$base_dir/config/release.env"
 profile=${PROFILE:-inference-node}
 case "$profile" in
-  inference-node) nvdriver=0 ;;
-  inference-node-nvdriver) nvdriver=1 ;;
-  *) echo "only inference-node[-nvdriver] profiles supported" >&2; exit 2 ;;
+  inference-node) nvdriver=0; vm=0 ;;
+  inference-node-nvdriver) nvdriver=1; vm=0 ;;
+  vm-node) nvdriver=0; vm=1 ;;
+  *) echo "only inference-node[-nvdriver]|vm-node profiles supported" >&2; exit 2 ;;
 esac
+# Overlay is profile-owned: inference carries NVIDIA/UMIE config,
+# vm-node carries fungos-init seed handling. Shared base overlay first.
+if [ "$vm" = 1 ]; then overlay_dir="$image_dir/rootfs-vm"; else overlay_dir="$image_dir/rootfs"; fi
 [ "$#" -ge 1 ] && [ "$#" -le 3 ] || { echo 'usage: build-disk.sh NEW_OUTPUT.img [COMPONENT_BUNDLE [VERIFY_MODE]]' >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo 'root required (mmdebstrap, loop mounts)' >&2; exit 1; }
 for tool in mmdebstrap sfdisk mkfs.ext4 mkfs.vfat losetup grub-install sha256sum; do
@@ -35,9 +39,9 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 # Secret/identity rejection, same guard list as installer/build.sh.
-if find "$image_dir/rootfs" \( -name 'ssh_host_*' -o -name '.mycelium' \
+if find "$overlay_dir" \( -name 'ssh_host_*' -o -name '.mycelium' \
      -o -name 'credentials.env' -o -name '.env' -o -name 'claim' \
-     -o -name 'first-contact.env' \) | grep -q .; then
+     -o -name 'first-contact.env' -o -name 'vm-instance.json' \) | grep -q .; then
   echo 'host identity or credential state found in image overlay' >&2; exit 1
 fi
 
@@ -45,7 +49,7 @@ runtime_components=absent
 if [ "$#" -ge 2 ]; then
   component_tool=${FUNGOS_COMPONENT_TOOL:-"$image_dir/../packages/target/release/component-bundle"}
   [ -x "$component_tool" ] || { echo 'build the Rust component-bundle verifier first' >&2; exit 1; }
-  verify_mode=${3:-verify}
+  if [ "$vm" = 1 ]; then verify_mode=${3:-verify-vm}; else verify_mode=${3:-verify}; fi
   "$component_tool" "$verify_mode" "$2"
   (cd "$2" && sha256sum -c SHA256SUMS)
   bundle_dir=$(realpath "$2")
@@ -54,7 +58,9 @@ if [ "$#" -ge 2 ]; then
   names=$(cut -f1 "$bundle_dir/components.tsv" | grep -v '^#' | sort | paste -sd, -)
   case "$names" in
     geode-client) runtime_components=geode-client-only-partial ;;
-    geode-client,mycelium) runtime_components=inference-mycelium-geode ;;
+    geode-client,mycelium)
+      if [ "$vm" = 1 ]; then runtime_components=vm-mycelium-geode;
+      else runtime_components=inference-mycelium-geode; fi ;;
     geode-client,mycelium,nvdriver-modules) runtime_components=inference-mycelium-geode-nvdriver ;;
     nvdriver-modules) runtime_components=nvdriver-modules-only-partial ;;
     mycelium,unibus-core) runtime_components=owner-debs ;;
@@ -78,7 +84,9 @@ fi
 "$base_dir/scripts/resolve-packages.sh" "$base_dir/profiles/$profile.capabilities" > "$work/packages"
 packages=$(paste -sd, "$work/packages")
 # Inference profile needs contrib/non-free/non-free-firmware (NVIDIA).
-components='main contrib non-free non-free-firmware'
+# vm-node is main-only (virtio kernel drivers, qemu-guest-agent).
+if [ "$vm" = 1 ]; then components='main';
+else components='main contrib non-free non-free-firmware'; fi
 mirror="deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT $DEBIAN_SUITE $components"
 updates="deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT $DEBIAN_SUITE-updates $components"
 security="deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/$DEBIAN_SNAPSHOT $DEBIAN_SUITE-security $components"
@@ -95,6 +103,7 @@ mmdebstrap --skip=cleanup/apt/lists --variant=minbase \
   --dpkgopt='path-exclude=/usr/share/locale/*' \
   "$DEBIAN_SUITE" "$rootfs" "$mirror" "$updates" "$security"
 
+if [ "$vm" = 0 ]; then
 # NVIDIA 580 + CUDA 12.9 from NVIDIA debian12 repo (only 580 source;
 # debian13 repo starts at 590 which drops Pascal). Exact version pins +
 # keyring sha256; apt pin file in overlay forbids >580 / CUDA13.
@@ -128,6 +137,7 @@ chroot "$rootfs" apt-get clean
 # DKMS MOK private key must never ship in distributable image (SB-off).
 rm -f "$rootfs/var/lib/dkms/mok.key" "$rootfs/var/lib/dkms/mok.pub"
 rm -f "$rootfs/etc/apt/sources.list"
+fi
 
 if [ -n "${bundle_dir:-}" ]; then
   # Actually install verified bundle .debs into rootfs (not just verify).
@@ -183,6 +193,10 @@ chroot "$rootfs" dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Packa
 driver_version=$(awk -F'\t' '$1=="nvidia-driver"{print $2}' "$output.installed.tsv")
 cuda_version=$(awk -F'\t' '$1=="cuda-cudart-12-9"{print $2}' "$output.installed.tsv")
 kernel_version=$(awk -F'\t' '$1=="linux-image-amd64"{print $2}' "$output.installed.tsv")
+if [ "$vm" = 1 ]; then
+  [ -z "$driver_version" ] || { echo 'vm-node must not carry NVIDIA driver' >&2; exit 1; }
+  for b in qemu-ga python3; do [ -x "$rootfs/usr/bin/$b" ] || [ -x "$rootfs/usr/sbin/$b" ] || { echo "$b absent" >&2; exit 1; }; done
+else
 [ -n "$driver_version" ] || { echo 'nvidia-driver absent from image' >&2; exit 1; }
 case "$driver_version" in 580.*) ;; *) echo "driver $driver_version is not pinned 580 branch" >&2; exit 1;; esac
 case "$cuda_version" in 12.9.*) ;; *) echo "CUDA $cuda_version is not pinned 12.9" >&2; exit 1;; esac
@@ -190,13 +204,20 @@ if awk -F'\t' '$2 ~ /^(58[1-9]|59[0-9]|6[0-9][0-9])\./ && $1 ~ /^(nvidia|libcuda
   echo 'installed set crosses Pascal driver ceiling' >&2; exit 1; fi
 for b in nvidia-smi; do [ -x "$rootfs/usr/bin/$b" ] || { echo "$b absent" >&2; exit 1; }; done
 ls "$rootfs"/usr/lib/x86_64-linux-gnu/libcuda.so* >/dev/null 2>&1 || ls "$rootfs"/usr/local/cuda-12.9/lib64/libcudart.so* >/dev/null 2>&1 || { echo 'libcuda/libcudart absent' >&2; exit 1; }
+fi
 
 # Overlays: shared base rootfs first, then image overlay.
 sh "$base_dir/scripts/apply-overlay.sh" "$base_dir/rootfs" "$rootfs"
-sh "$base_dir/scripts/apply-overlay.sh" "$image_dir/rootfs" "$rootfs"
+sh "$base_dir/scripts/apply-overlay.sh" "$overlay_dir" "$rootfs"
 chmod 0755 "$rootfs/usr/libexec/fungos-first-contact" \
-  "$rootfs/usr/libexec/fungos-verify-update" \
-  "$rootfs/usr/libexec/fungos-genesis-firstboot"
+  "$rootfs/usr/libexec/fungos-verify-update"
+if [ "$vm" = 1 ]; then
+  chmod 0755 "$rootfs/usr/libexec/fungos-init" "$rootfs/usr/lib/fungos/genesis-adapter.py"
+  # virtio drivers must be in initrd for virtio-blk root on cloud/QEMU.
+  chroot "$rootfs" update-initramfs -u >/dev/null 2>&1 || { echo 'update-initramfs failed' >&2; exit 1; }
+else
+  chmod 0755 "$rootfs/usr/libexec/fungos-genesis-firstboot"
+fi
 # Overlay files ship 0660 in repo; daemons run as non-root users
 # (systemd-network) must read their config. Normalize config trees.
 find "$rootfs/etc/fungos" "$rootfs/etc/apt/preferences.d" "$rootfs/etc/modprobe.d" \
@@ -209,7 +230,9 @@ mkdir -p "$rootfs/etc/systemd/system/multi-user.target.wants" \
   "$rootfs/usr/lib/fungos/first-contact.d" \
   "$rootfs/var/cache/fungos-vfs" "$rootfs/boot/efi"
 ln -sfn /run/systemd/resolve/stub-resolv.conf "$rootfs/etc/resolv.conf"
-for unit in systemd-networkd systemd-resolved ssh fungos-first-contact fungos-genesis-firstboot fungos-umie; do
+if [ "$vm" = 1 ]; then units="systemd-networkd systemd-resolved ssh fungos-first-contact fungos-init qemu-guest-agent";
+else units="systemd-networkd systemd-resolved ssh fungos-first-contact fungos-genesis-firstboot fungos-umie"; fi
+for unit in $units; do
   ln -sfn "/usr/lib/systemd/system/$unit.service" \
     "$rootfs/etc/systemd/system/multi-user.target.wants/$unit.service"
 done
@@ -232,16 +255,23 @@ if find "$rootfs" \( -name 'ssh_host_*_key' -o -name 'claim' -o -name 'credentia
 fi
 [ ! -s "$rootfs/etc/machine-id" ] || { echo 'machine-id baked in' >&2; exit 1; }
 
-# GPT: bios_grub 1M, ESP 512M, root 10G (580+CUDA12.9), VFS 2G, genesis 64M.
-truncate -s 13056M "$output"
-sfdisk "$output" <<'EOF'
+# GPT: bios_grub 1M, ESP 512M, root (10G inference 580+CUDA12.9 /
+# 6G vm-node), VFS 2G (grows first boot), genesis 64M.
+if [ "$vm" = 1 ]; then
+  truncate -s 8960M "$output"
+  root_sectors=12582912; vfs_start=13635584; genesis_start=17829888
+else
+  truncate -s 13056M "$output"
+  root_sectors=20971520; vfs_start=22024192; genesis_start=26218496
+fi
+sfdisk "$output" <<EOF
 label: gpt
 unit: sectors
 start=2048, size=2048, type=21686148-6449-6E6F-744E-656564454649, name="bios_grub"
 start=4096, size=1048576, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="esp"
-start=1052672, size=20971520, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"
-start=22024192, size=4194304, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="vfs-cache"
-start=26218496, size=131072, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="genesis"
+start=1052672, size=$root_sectors, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"
+start=$vfs_start, size=4194304, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="vfs-cache"
+start=$genesis_start, size=131072, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="genesis"
 EOF
 loop=$(losetup --find --show --partscan "$output")
 partprobe "$loop" 2>/dev/null || true
@@ -309,12 +339,12 @@ set default=0
 insmod part_gpt
 insmod ext2
 search --no-floppy --label FUNGOS_ROOT --set=root
-menuentry "fungOS inference-node" {
-  linux /boot/vmlinuz-$kver root=LABEL=FUNGOS_ROOT ro console=tty0 console=ttyS0,115200n8 modprobe.blacklist=nouveau systemd.show_status=1
+menuentry "fungOS $profile" {
+  linux /boot/vmlinuz-$kver root=LABEL=FUNGOS_ROOT ro console=tty0 console=ttyS0,115200n8 systemd.show_status=1
   initrd /boot/initrd.img-$kver
 }
-menuentry "fungOS inference-node (recovery serial)" {
-  linux /boot/vmlinuz-$kver root=LABEL=FUNGOS_ROOT ro console=ttyS0,115200n8 modprobe.blacklist=nouveau systemd.unit=rescue.target
+menuentry "fungOS $profile (recovery serial)" {
+  linux /boot/vmlinuz-$kver root=LABEL=FUNGOS_ROOT ro console=ttyS0,115200n8 systemd.unit=rescue.target
   initrd /boot/initrd.img-$kver
 }
 EOF
@@ -354,10 +384,16 @@ source_commit=${SOURCE_COMMIT:-$(git -C "$image_dir" rev-parse HEAD 2>/dev/null 
   echo "debian_snapshot=$DEBIAN_SNAPSHOT"
   echo "snapshot_note=pinned; refresh+requalify owed before production"
   echo "kernel=$kver"
-  echo "nvidia_driver=$driver_version"
-  echo "cuda_runtime=$cuda_version"
-  echo "pascal_ceiling=driver<=580 cuda<13"
-  echo "nvidia_repo=debian12-pinned-580.196.11-cuda12.9-keyring-sha256-e7f219ea"
+  if [ "$vm" = 1 ]; then
+    echo "seed=nocloud-cidata+configdrive-config-2 fungos-init"
+    echo "formats=raw+qcow2-compressed-via-build-vm.sh"
+    echo "clone_safe=machine-id+ssh-host-keys+mycelium-identity-absent-per-instance-seed"
+  else
+    echo "nvidia_driver=$driver_version"
+    echo "cuda_runtime=$cuda_version"
+    echo "pascal_ceiling=driver<=580 cuda<13"
+    echo "nvidia_repo=debian12-pinned-580.196.11-cuda12.9-keyring-sha256-e7f219ea"
+  fi
   echo "secure_boot=off-default shim-present-unproven"
   echo "identity=absent-generated-first-boot"
   echo "claim=absent-injected-at-write-time"
@@ -375,4 +411,4 @@ source_commit=${SOURCE_COMMIT:-$(git -C "$image_dir" rev-parse HEAD 2>/dev/null 
   fi
 } > "$output.manifest"
 sha256sum "$output" > "$output.sha256"
-echo "built $output driver=$driver_version cuda=$cuda_version kernel=$kver"
+echo "built $output profile=$profile driver=${driver_version:-none} cuda=${cuda_version:-none} kernel=$kver"

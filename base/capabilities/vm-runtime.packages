@@ -1,0 +1,19 @@
+# VM node (cloud/boat-style): virtio guest, seed-driven first boot.
+# No NVIDIA, no display. fungos-init (image/rootfs-vm) reads a
+# cloud-init NoCloud/ConfigDrive seed; cloud-init itself is not
+# installed (see image/VM.md for the grounded pick).
+linux-image-amd64
+initramfs-tools
+grub-efi-amd64-bin
+grub-pc-bin
+shim-signed
+efibootmgr
+dosfstools
+e2fsprogs
+cloud-guest-utils
+qemu-guest-agent
+python3
+ca-certificates
+curl
+jq
+pciutils

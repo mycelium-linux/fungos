@@ -131,6 +131,19 @@ done
 if printf '%s\n' "$inference" | grep -E '^(mesa-vulkan-drivers|libwayland-server0|weston)$' >/dev/null; then
   echo "inference-node includes display dependencies" >&2; exit 1
 fi
+# vm-node: virtio guest + seed first boot, no NVIDIA/display.
+vmnode=$("$base_dir/scripts/resolve-packages.sh" "$base_dir/profiles/vm-node.capabilities")
+for required in linux-image-amd64 qemu-guest-agent python3 cloud-guest-utils shim-signed; do
+  printf '%s\n' "$vmnode" | grep -Fx "$required" >/dev/null || {
+    echo "vm-node missing: $required" >&2; exit 1; }
+done
+for inherited in $headless; do
+  printf '%s\n' "$vmnode" | grep -Fx "$inherited" >/dev/null || {
+    echo "vm-node failed to inherit headless-edge package: $inherited" >&2; exit 1; }
+done
+if printf '%s\n' "$vmnode" | grep -E '^(nvidia-driver|dkms|linux-headers-amd64|mesa-vulkan-drivers|weston|cloud-init)$' >/dev/null; then
+  echo "vm-node includes NVIDIA/display/cloud-init dependencies" >&2; exit 1
+fi
 # nvdriver variant: same apt package set as inference-node (module swap
 # is bundle + boot-entry only), inherited via @inference-node, no fork.
 nvdriver=$("$base_dir/scripts/resolve-packages.sh" "$base_dir/profiles/inference-node-nvdriver.capabilities")

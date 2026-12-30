@@ -80,3 +80,7 @@ is verified by package inspection in the manifest/installed.tsv.
 3. Write image (gated writer, approved serial, old OS disk disconnected
    first run), inject temp claim, boot, phone-home receipt, approve
    temp→permanent upgrade, Geode lease, UMIE node registration.
+
+## vm-node image
+
+Cloud-init-style seed VM image (qcow2+raw, NoCloud/ConfigDrive): see `image/VM.md`.

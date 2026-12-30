@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""fungos-init — cloud-init-style first boot for fungOS vm-node images.
+
+Reads a NoCloud seed (volume label `cidata`: meta-data, user-data,
+network-config) or ConfigDrive (label `config-2`:
+openstack/latest/{meta_data.json,user_data,network_config.json}).
+cloud-init itself is not installed: the enrollment contract (one-time
+GEN1 genesis claim + MYC1 peer claim, single-use, shred-on-consume,
+instance-id binding) is fungOS-specific and would need a custom
+cloud-init module anyway; this reader is deterministic, has no
+datasource probing delays, and never creates password users.
+
+Seed absent  -> inert boot, no enrollment, labelled.
+Same instance-id on reboot -> persistence, no re-redeem.
+Different instance-id after enrollment -> identity-mismatch, refused
+(clone of an enrolled disk must be sysprepped, never re-seeded).
+Same seed on a pristine clone -> genesis/mycelium claim single-use
+rejects server-side; recorded as replay-rejected, not retried.
+
+Claims live only in the seed (0600 file / ISO) and tmpfs staging;
+they are shredded after use and never written to the root disk.
+Geode refs only in seed; secret values leased post-enrollment,
+recorded length-only by the genesis adapter.
+"""
+import hashlib, json, os, re, shutil, subprocess, sys, time
+
+STATE_DIR = "/var/lib/fungos"
+INSTANCE = os.path.join(STATE_DIR, "vm-instance.json")
+RECEIPT = os.path.join(STATE_DIR, "vm-receipt.json")
+SEED_MOUNT = "/run/fungos-seed"
+STAGE = "/run/fungos-init"
+SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def log(msg):
+    line = f"FUNGOS-INIT: {msg}"
+    print(line, flush=True)
+    try:
+        with open("/dev/console", "w") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def parse_yaml_subset(text):
+    """Parse the seed YAML subset make-seed.sh emits (and hand-written
+    equivalents): nested maps by indentation, scalar values, inline
+    [a, b] lists, and '- item' lists. Not a general YAML parser."""
+    root = {}
+    stack = [(-1, root)]
+    lines = []
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        lines.append((indent, raw.strip()))
+    for i, (indent, content) in enumerate(lines):
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+        if content.startswith("- "):
+            if isinstance(parent, list):
+                parent.append(scalar(content[2:].strip()))
+            continue
+        if ":" not in content:
+            continue
+        key, _, val = content.partition(":")
+        key, val = key.strip(), val.strip()
+        if val == "":
+            nxt = lines[i + 1][1] if i + 1 < len(lines) else ""
+            child = [] if nxt.startswith("- ") else {}
+            if isinstance(parent, dict):
+                parent[key] = child
+            stack.append((indent, child))
+        elif isinstance(parent, dict):
+            parent[key] = scalar(val)
+    return root
+
+
+def scalar(val):
+    val = val.strip().strip('"').strip("'")
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        return [scalar(v) for v in inner.split(",")] if inner else []
+    if val in ("true", "True"):
+        return True
+    if val in ("false", "False"):
+        return False
+    return val
+
+
+def find_seed():
+    for label in ("cidata", "CIDATA", "config-2", "CONFIG-2"):
+        r = run(["blkid", "-L", label])
+        dev = r.stdout.strip()
+        if r.returncode == 0 and dev:
+            os.makedirs(SEED_MOUNT, exist_ok=True)
+            if run(["mount", "-o", "ro", dev, SEED_MOUNT]).returncode == 0:
+                return SEED_MOUNT
+    return None
+
+
+def read_seed(mount):
+    seed = {}
+    meta_p = os.path.join(mount, "meta-data")
+    user_p = os.path.join(mount, "user-data")
+    net_p = os.path.join(mount, "network-config")
+    if os.path.exists(meta_p):
+        seed["meta"] = parse_yaml_subset(open(meta_p).read())
+        seed["user"] = parse_yaml_subset(open(user_p).read()) if os.path.exists(user_p) else {}
+        seed["net"] = parse_yaml_subset(open(net_p).read()) if os.path.exists(net_p) else {}
+        seed["transport"] = "nocloud"
+        return seed
+    os_meta = os.path.join(mount, "openstack/latest/meta_data.json")
+    if os.path.exists(os_meta):
+        meta = json.load(open(os_meta))
+        seed["meta"] = {"instance-id": meta.get("uuid", ""),
+                        "local-hostname": meta.get("hostname", "")}
+        ud = os.path.join(mount, "openstack/latest/user_data")
+        seed["user"] = parse_yaml_subset(open(ud).read()) if os.path.exists(ud) else {}
+        seed["net"] = {}
+        seed["transport"] = "configdrive"
+        return seed
+    return None
+
+
+def write0600(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def shred(path):
+    run(["shred", "-u", path])
+    if os.path.exists(path):
+        os.unlink(path)
+
+
+def wait_route(timeout=60):
+    for _ in range(timeout):
+        if "default" in run(["ip", "route", "show", "default"]).stdout:
+            return True
+        time.sleep(1)
+    return False
+
+
+def apply_network(net):
+    """DHCP is the image default (20-wired.network). Static only when
+    the seed network-config carries addresses; subset of netplan v2."""
+    try:
+        eth = net["ethernets"]
+        first = next(iter(eth.values()))
+    except (KeyError, StopIteration, AttributeError):
+        return "dhcp-default"
+    addrs = first.get("addresses") or []
+    if not addrs:
+        return "dhcp-default"
+    gw = first.get("gateway4", "")
+    ns = (first.get("nameservers") or {}).get("addresses") or []
+    lines = ["[Match]", "Name=en* eth*", "", "[Network]"]
+    for a in addrs:
+        lines.append(f"Address={a}")
+    if gw:
+        lines.append(f"Gateway={gw}")
+    for n in ns:
+        lines.append(f"DNS={n}")
+    with open("/etc/systemd/network/25-fungos-seed.network", "w") as f:
+        f.write("\n".join(lines) + "\n")
+    run(["systemctl", "restart", "systemd-networkd"])
+    return "static-seed"
+
+
+def enroll(seed, instance_id, hostname):
+    fungos = (seed["user"].get("fungos") or {})
+    desktop = str(fungos.get("desktop", ""))
+    role = str(fungos.get("role", "vm-node"))
+    node_type = str(fungos.get("node_type", "edge"))
+    ttl = str(fungos.get("ttl", ""))
+    for name, val in (("desktop", desktop), ("role", role)):
+        if val and not SAFE.match(val):
+            log(f"enroll-failed invalid-{name}")
+            return 1
+    if node_type not in ("core", "edge"):
+        log("enroll-failed invalid-node_type")
+        return 1
+    if hostname and SAFE.match(hostname):
+        with open("/etc/hostname", "w") as f:
+            f.write(hostname + "\n")
+        run(["hostnamectl", "set-hostname", hostname])
+    net_mode = apply_network(seed["net"])
+    if not wait_route():
+        log("enroll-failed no-default-route")
+        return 1
+    os.makedirs(STAGE, exist_ok=True)
+    os.chmod(STAGE, 0o700)
+    result = {"instance_id": instance_id, "hostname": hostname,
+              "desktop": desktop, "role": role, "node_type": node_type,
+              "ttl": ttl, "transport": seed["transport"],
+              "network": net_mode, "enrolled_at": int(time.time())}
+
+    # 1. Genesis GEN1: phone-home -> redeem temp enrollment -> geode
+    #    lease proof (length-only, inside adapter).
+    genesis_claim = str(fungos.get("genesis_claim", ""))
+    genesis_url = str(fungos.get("genesis_url", "https://genesis.fpl.dev"))
+    if genesis_claim:
+        claim_p = os.path.join(STAGE, "genesis-claim")
+        env_p = os.path.join(STAGE, "genesis.env")
+        write0600(claim_p, genesis_claim + "\n")
+        write0600(env_p, f"GENESIS_ID={instance_id}\nGENESIS_URL={genesis_url}\n"
+                         f"GENESIS_CLAIM_FILE={claim_p}\nTRANSPORT={seed['transport']}\n")
+        r = None
+        for attempt in range(6):
+            r = run(["/usr/lib/fungos/genesis-adapter.py", env_p])
+            if r.returncode == 0 or "status=403" in r.stdout or "status=409" in r.stdout:
+                break
+            log(f"genesis-attempt-{attempt + 1}-failed retrying")
+            time.sleep(5)
+        for line in (r.stdout + r.stderr).splitlines():
+            if "GENESIS_" in line or "Error" in line:
+                log(line.strip()[:200])
+        shred(claim_p); shred(env_p)
+        result["genesis_claim_sha256"] = hashlib.sha256(
+            genesis_claim.encode()).hexdigest()
+        if r.returncode != 0:
+            if "status=403" in r.stdout or "status=409" in r.stdout:
+                log("replay-rejected genesis-redeem-failed")
+                result["state"] = "replay-rejected"
+                write0600(INSTANCE, json.dumps(result))
+                return 0
+            log("enroll-failed genesis-unreachable")
+            return 1
+        result["genesis"] = "enrolled"
+    else:
+        result["genesis"] = "absent-labelled"
+
+    # 2. Mycelium MYC1 peer claim via packaged first-contact adapter
+    #    (PROFILE=fungos-cloud is its accepted profile set).
+    myc_claim = str(fungos.get("mycelium_claim", ""))
+    if myc_claim:
+        os.makedirs("/run/fungos-first-contact", exist_ok=True)
+        os.chmod("/run/fungos-first-contact", 0o700)
+        write0600("/run/fungos-first-contact/claim", myc_claim + "\n")
+        write0600("/etc/fungos/first-contact.env", "PROFILE=fungos-cloud\n")
+        r = run(["/usr/libexec/fungos-first-contact",
+                 "/etc/fungos/first-contact.env"])
+        shred("/run/fungos-first-contact/claim")
+        result["mycelium_claim_sha256"] = hashlib.sha256(
+            myc_claim.encode()).hexdigest()
+        if r.returncode != 0:
+            log("enroll-failed mycelium-setup")
+            return 1
+        run(["systemctl", "start", "mycelium.service"])
+        # iroh-tun overlay enable, best-effort labelled.
+        tun = "absent"
+        addr = run(["mycelium", "iroh-tun", "address", "--json"])
+        try:
+            overlay = json.loads(addr.stdout).get("address", "")
+        except Exception:
+            overlay = ""
+        if overlay:
+            cfg = run(["mycelium", "iroh-tun", "config", "--tun", "mycelium0",
+                       "--overlay", overlay if "/" in overlay else overlay + "/128",
+                       "--enabled", "true", "--write"])
+            if cfg.returncode == 0:
+                run(["systemctl", "restart", "mycelium.service"])
+                tun = "enabled"
+        result["mycelium"] = "enrolled"
+        result["iroh_tun"] = tun
+        log(f"mycelium-enrolled iroh_tun={tun}")
+    else:
+        result["mycelium"] = "absent-labelled-pending-myc1-mint"
+
+    # 3. SSH cert auth: CA pubkey + principals arrive in seed (public
+    #    material; test authorities use their own CA, prod seed carries
+    #    fleet CA). User created locked; cert-only login.
+    ca_pub = str(fungos.get("ssh_ca_pubkey", ""))
+    ssh_user = str(fungos.get("ssh_user", ""))
+    principals = fungos.get("ssh_principals") or []
+    if ca_pub and ssh_user and SAFE.match(ssh_user):
+        if run(["id", ssh_user]).returncode != 0:
+            run(["useradd", "--create-home", "--shell", "/bin/bash", ssh_user])
+            run(["passwd", "-l", ssh_user])
+        with open("/etc/ssh/fungos_ca.pub", "w") as f:
+            f.write(ca_pub + "\n")
+        os.makedirs("/etc/ssh/authorized_principals", exist_ok=True)
+        with open(f"/etc/ssh/authorized_principals/{ssh_user}", "w") as f:
+            for p in principals:
+                f.write(str(p) + "\n")
+        with open("/etc/ssh/sshd_config.d/60-fungos-vm.conf", "w") as f:
+            f.write("TrustedUserCAKeys /etc/ssh/fungos_ca.pub\n"
+                    "AuthorizedPrincipalsFile /etc/ssh/authorized_principals/%u\n")
+        if run(["sshd", "-t"]).returncode == 0:
+            run(["systemctl", "--no-block", "restart", "ssh.service"])
+            result["ssh_cert"] = f"ca-trusted user={ssh_user}"
+        else:
+            result["ssh_cert"] = "sshd-config-rejected"
+    else:
+        result["ssh_cert"] = "absent-labelled"
+
+    result["state"] = "enrolled"
+    write0600(INSTANCE, json.dumps(result, indent=1))
+    with open(RECEIPT, "w") as f:
+        json.dump({k: v for k, v in result.items()
+                   if "sha256" not in k}, f, indent=1)
+    log(f"enrolled instance={instance_id} desktop={desktop} "
+        f"node_type={node_type} genesis={result['genesis']} "
+        f"mycelium={result['mycelium']} ssh={result['ssh_cert']}")
+    return 0
+
+
+def main():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    recorded = None
+    if os.path.exists(INSTANCE):
+        try:
+            recorded = json.load(open(INSTANCE))
+        except Exception:
+            recorded = None
+    mount = find_seed()
+    if not mount:
+        if recorded and recorded.get("state") == "enrolled":
+            log(f"persistence instance={recorded['instance_id']} seed-absent")
+        else:
+            log("seed-absent-inert NO-ENROLLMENT")
+        return 0
+    try:
+        seed = read_seed(mount)
+    finally:
+        run(["umount", mount])
+    if not seed:
+        log("seed-unreadable-inert NO-ENROLLMENT")
+        return 0
+    instance_id = str(seed["meta"].get("instance-id", ""))
+    hostname = str(seed["meta"].get("local-hostname", ""))
+    if not instance_id or not SAFE.match(instance_id):
+        log("seed-invalid-instance-id NO-ENROLLMENT")
+        return 0
+    if recorded:
+        if recorded.get("instance_id") == instance_id:
+            log(f"persistence instance={instance_id} no-re-redeem")
+            return 0
+        log(f"identity-mismatch recorded={recorded.get('instance_id')} "
+            f"seed={instance_id} replay-rejected")
+        return 0
+    return enroll(seed, instance_id, hostname)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

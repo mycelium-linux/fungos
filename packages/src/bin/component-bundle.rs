@@ -25,8 +25,11 @@ fn hex(value: &str, length: usize) -> bool {
 
 /// Explicitly requested component set. Narrow modes never weaken a wider
 /// mode: each mode requires its exact set, and a bundle prepared for one
-/// mode is rejected by every other mode.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// mode is rejected by every mode whose set differs. `Vm` deliberately
+/// shares the `Inference` set (same enrollment/daemon + Geode broker, no
+/// Unibus/nvdriver); the distinct verb names the VM profile intent at the
+/// call site, so a VM bundle also satisfies the inference set by design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     /// Headless-edge release set.
     Full,
@@ -47,6 +50,11 @@ enum Mode {
     /// nvdriver-modules alone, partial: proves the owner package through
     /// the gate before a full inference bundle exists. Not operational.
     InferenceNvdriverQualification,
+    /// VM set: enrollment/daemon plus the Geode broker, same exact set as
+    /// `Inference`. The mycelium package must carry `./usr/bin/iroh-tun`
+    /// (required of mycelium in every mode; see `required_paths`), which
+    /// the VM profile uses for its tunnel networking.
+    Vm,
 }
 
 impl Mode {
@@ -60,6 +68,7 @@ impl Mode {
                 BTreeSet::from(["mycelium", "geode-client", "nvdriver-modules"])
             }
             Mode::InferenceNvdriverQualification => BTreeSet::from(["nvdriver-modules"]),
+            Mode::Vm => BTreeSet::from(["mycelium", "geode-client"]),
         }
     }
 }
@@ -312,6 +321,8 @@ fn mode_for(verb: &str) -> Option<(bool, Mode)> {
         "verify-inference-nvdriver-qualification" => {
             (false, Mode::InferenceNvdriverQualification)
         }
+        "prepare-vm" => (true, Mode::Vm),
+        "verify-vm" => (false, Mode::Vm),
         _ => return None,
     })
 }
@@ -355,7 +366,7 @@ fn main() -> Result<()> {
         }
         _ => {
             return Err(
-                "usage: component-bundle prepare[-mycelium-qualification|-inference|-inference-qualification|-inference-nvdriver|-inference-nvdriver-qualification] INPUT.tsv NEW_DIRECTORY | verify[-mycelium-qualification|-inference|-inference-qualification|-inference-nvdriver|-inference-nvdriver-qualification] BUNDLE_DIRECTORY"
+                "usage: component-bundle prepare[-mycelium-qualification|-inference|-inference-qualification|-inference-nvdriver|-inference-nvdriver-qualification|-vm] INPUT.tsv NEW_DIRECTORY | verify[-mycelium-qualification|-inference|-inference-qualification|-inference-nvdriver|-inference-nvdriver-qualification|-vm] BUNDLE_DIRECTORY"
                     .into(),
             )
         }
@@ -502,6 +513,23 @@ mod tests {
         assert!(required_paths("iroh-tun").is_err(), "helper is not a component");
     }
     #[test]
+    fn vm_requires_exactly_mycelium_and_geode_client() {
+        let input = format!("{}
+{}", row("mycelium"), row("geode-client"));
+        assert_eq!(parse_for(&input, Mode::Vm).unwrap().len(), 2);
+        assert!(parse_for(&row("mycelium"), Mode::Vm).is_err());
+        assert!(parse_for(&row("geode-client"), Mode::Vm).is_err());
+        assert!(parse_for("", Mode::Vm).is_err());
+        let swapped = format!("{}
+{}", row("mycelium"), row("unibus-core"));
+        assert!(parse_for(&swapped, Mode::Vm).is_err());
+    }
+    #[test]
+    fn vm_verbs_map_to_vm_mode() {
+        assert!(matches!(mode_for("prepare-vm"), Some((true, Mode::Vm))));
+        assert!(matches!(mode_for("verify-vm"), Some((false, Mode::Vm))));
+    }
+    #[test]
     fn secret_paths_rejected() {
         for entry in [
             "./etc/geode-client/server.pem",
@@ -529,6 +557,7 @@ mod tests {
         for entry in [
             "./usr/bin/geoded",
             "./usr/bin/mycelium",
+            "./usr/bin/iroh-tun",
             "./usr/lib/systemd/system/geode-client.service",
             "./usr/lib/sysusers.d/geode-client.conf",
             "./usr/share/doc/geode-client/copyright",
